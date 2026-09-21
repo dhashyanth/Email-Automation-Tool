@@ -1,6 +1,3 @@
-import imaplib
-import email
-from email.header import decode_header
 import os
 import sys
 import uuid
@@ -8,7 +5,7 @@ import json
 from datetime import datetime
 from dotenv import load_dotenv
 
-# Ensure stdout handles UTF-8 (emojis etc.) safely on Windows
+# Ensure stdout handles UTF-8 safely on Windows
 if sys.stdout.encoding != 'utf-8':
     try:
         sys.stdout.reconfigure(encoding='utf-8', errors='replace')
@@ -18,14 +15,13 @@ if sys.stdout.encoding != 'utf-8':
 # Load credentials from .env in the parent directory
 load_dotenv(os.path.join(os.path.dirname(os.path.dirname(__file__)), '.env'))
 
-# Placeholder configuration for IMAP
-IMAP_SERVER = os.getenv("IMAP_SERVER", "imap.gmail.com")
-EMAIL_ACCOUNT = os.getenv("EMAIL_ACCOUNT")
-PASSWORD = os.getenv("EMAIL_PASSWORD")
+# Optional default email fallback for CLI scripts
+DEFAULT_EMAIL_ACCOUNT = os.getenv("EMAIL_ACCOUNT")
 
 # Import App and Models for DB Access
 from app import create_app
 from models import db, Email, Classification, ExtractedEntity, DraftReply
+from auth import extract_name_from_email
 
 # Initialize LLM Client
 try:
@@ -38,24 +34,7 @@ except Exception as e:
 
 VALID_CATEGORIES = {'Enquiry', 'Sales', 'Advertisement', 'Finance', 'Marketing', 'HR', 'Other'}
 
-def decode_mime_header(header_value):
-    if not header_value:
-        return ""
-    decoded_parts = []
-    try:
-        for part, encoding in decode_header(header_value):
-            if isinstance(part, bytes):
-                try:
-                    decoded_parts.append(part.decode(encoding or 'utf-8', errors='replace'))
-                except Exception:
-                    decoded_parts.append(part.decode('latin1', errors='replace'))
-            else:
-                decoded_parts.append(str(part))
-        return "".join(decoded_parts)
-    except Exception:
-        return str(header_value)
-
-def classify_email_sync(email_record):
+def classify_email_sync(email_record, user_email=None):
     if llm_client is None:
         print("LLM Client not initialized. Skipping classification.")
         return
@@ -175,22 +154,22 @@ Body:
         email_record.processed_status = 'COMPLETED'
         print("Classification complete and saved to DB.")
         
-        # If requires_reply is True, generate an AI draft reply
+        # If requires_reply is True, generate an AI draft reply dynamically
         if requires_reply:
-            generate_draft_reply_sync(email_record)
+            generate_draft_reply_sync(email_record, user_email=user_email)
         
     except Exception as e:
         email_record.processed_status = 'FAILED'
         print(f"Classification failed: {e}")
 
-def generate_draft_reply_sync(email_record):
+def generate_draft_reply_sync(email_record, user_email=None):
     if llm_client is None:
         return
         
     try:
-        user_name = os.getenv("USER_NAME", "Dhashyanth")
-        user_email = email_record.recipient_email or EMAIL_ACCOUNT or "dhashyanthnedumaran@gmail.com"
-        user_context_or_role = os.getenv("USER_ROLE_OR_CONTEXT", "Team Administrator")
+        active_email = user_email or email_record.recipient_email or DEFAULT_EMAIL_ACCOUNT or "user@company.com"
+        active_name = extract_name_from_email(active_email)
+        user_context_or_role = os.getenv("USER_ROLE_OR_CONTEXT", "Team Member")
         
         sender_email = email_record.sender_email
         email_subject = email_record.subject
@@ -200,13 +179,13 @@ def generate_draft_reply_sync(email_record):
 You are an intelligent executive email assistant. Your task is to draft a professional, context-aware reply to all the requires_reply = Yes emails on behalf of the user.
 
 ### Context:
-- Current User Name: {user_name}
-- Current User Email: {user_email}
+- Current User Name: {active_name}
+- Current User Email: {active_email}
 - Company / Team Context (Optional): {user_context_or_role}
 
 ### Incoming Email:
 - From: {sender_email}
-- To: {user_email}
+- To: {active_email}
 - CC: []
 - Subject: {email_subject}
 - Received Body:
@@ -216,7 +195,7 @@ You are an intelligent executive email assistant. Your task is to draft a profes
 
 ### Drafting Rules:
 1. Routing Fields:
-   - "from": Must always be the Current User's email ({user_email}).
+   - "from": Must always be the Current User's email ({active_email}).
    - "to": Must be the original sender's email ({sender_email}).
    - "cc": Include original CCs if the discussion involves multiple active participants; otherwise, keep as an empty array.
    - "subject": Prefix with "Re: " followed by the original subject (avoid duplicating existing "Re: " prefixes).
@@ -225,12 +204,12 @@ You are an intelligent executive email assistant. Your task is to draft a profes
    - Match the tone: Professional, clear, concise, and courteous.
    - Address all specific questions, schedule requests, or action items from the incoming email.
    - If missing specific personal information (e.g., exact meeting availability, private credentials, specific internal figures), insert a clear placeholder in brackets like [Insert preferred date/time] so the user can edit it easily before submitting.
-   - Include a natural sign-off using the user's name: {user_name}.
+   - Include a natural sign-off using the user's name: {active_name}.
 
 ### Output Format:
 Return strictly a valid JSON object matching this schema:
 {{
-  "from": "{user_email}",
+  "from": "{active_email}",
   "to": "{sender_email}",
   "cc": [],
   "subject": "Re: Subject line",
@@ -243,7 +222,7 @@ Return strictly a valid JSON object matching this schema:
             {"role": "user", "content": reply_prompt}
         ]
         
-        print(f"Generating AI draft reply for email '{email_record.subject}'...")
+        print(f"Generating AI draft reply for email '{email_record.subject}' on behalf of {active_email}...")
         result = llm_client.query_llm(provider="Amazon Bedrock", model="qwen3-235b-a22b", messages=messages)
         
         raw_text = ""
@@ -271,7 +250,7 @@ Return strictly a valid JSON object matching this schema:
         draft = DraftReply(
             id=str(uuid.uuid4()),
             email_id=email_record.id,
-            from_email=parsed_draft.get("from", user_email),
+            from_email=parsed_draft.get("from", active_email),
             to_email=parsed_draft.get("to", sender_email),
             cc_emails=parsed_draft.get("cc", []),
             subject=parsed_draft.get("subject", f"Re: {email_subject}"),
@@ -285,126 +264,185 @@ Return strictly a valid JSON object matching this schema:
     except Exception as e:
         print(f"Failed to generate draft reply: {e}")
 
-def fetch_emails():
+def process_classification_background(app, email_id, user_email=None):
+    with app.app_context():
+        # Re-fetch email inside this context
+        from models import db, Email
+        email_record = Email.query.get(email_id)
+        if email_record:
+            classify_email_sync(email_record, user_email=user_email)
+            db.session.commit()
+
+def fetch_emails(user_email=None, start_date=None, end_date=None, delegated_token=None):
+    import requests
+    from graph_auth import get_graph_token
+    from dateutil import parser as date_parser
+    import threading
+    
+    target_account = user_email or DEFAULT_EMAIL_ACCOUNT
+    if not target_account:
+        print("[Ingestion] No target email account specified for fetching. Skipping.")
+        return
+        
     app = create_app()
     with app.app_context():
         try:
-            print("Connecting to IMAP server...")
-            mail = imaplib.IMAP4_SSL(IMAP_SERVER)
-            mail.login(EMAIL_ACCOUNT, PASSWORD)
-            mail.select("inbox")
+            if delegated_token:
+                print(f"Connecting to Microsoft Graph API via Delegated Token for {target_account}...")
+                token = delegated_token
+                is_delegated = True
+            else:
+                print(f"Connecting to Microsoft Graph API via Application Token for {target_account}...")
+                token = get_graph_token()
+                is_delegated = False
+
+            headers = {
+                'Authorization': f'Bearer {token}',
+                'Content-Type': 'application/json',
+                'Prefer': 'outlook.body-content-type="text"'
+            }
             
-            status, messages = mail.search(None, "UNSEEN")
-            if status != "OK" or not messages[0]:
-                print("No new emails.")
-                return
-                
-            email_ids = messages[0].split()
-            
-            # Reverse to process most recent emails first
-            email_ids = list(reversed(email_ids))
-            
-            # Read MAX_EMAILS_PER_FETCH from env, defaulting to 20
-            max_emails = int(os.getenv("MAX_EMAILS_PER_FETCH", 20))
-            
-            # Limit to configured max emails
-            email_ids = email_ids[:max_emails]
-            
-            print(f"Found {len(messages[0].split())} new emails. Processing the first {len(email_ids)}...")
-            
-            for e_id in email_ids:
+            # Date filters (fetch all emails whether read or unread)
+            def format_graph_datetime(dt_val, is_end=False):
+                if not dt_val:
+                    return None
                 try:
-                    status, msg_data = mail.fetch(e_id, "(RFC822)")
-                    for response_part in msg_data:
-                        if isinstance(response_part, tuple):
-                            msg = email.message_from_bytes(response_part[1])
-                            subject = decode_mime_header(msg.get("Subject", ""))
-                            sender = decode_mime_header(msg.get("From", ""))
-                            
-                            body_text = ""
-                            if msg.is_multipart():
-                                for part in msg.walk():
-                                    if part.get_content_type() == "text/plain":
-                                        payload = part.get_payload(decode=True)
-                                        if payload:
-                                            try:
-                                                charset = part.get_content_charset() or 'utf-8'
-                                                body_text = payload.decode(charset, errors='replace')
-                                            except Exception:
-                                                body_text = payload.decode('utf-8', errors='replace')
-                                        break
-                            else:
-                                payload = msg.get_payload(decode=True)
-                                if payload:
-                                    try:
-                                        charset = msg.get_content_charset() or 'utf-8'
-                                        body_text = payload.decode(charset, errors='replace')
-                                    except Exception:
-                                        body_text = payload.decode('utf-8', errors='replace')
-                                
-                            print(f"Processing email: {subject}")
-                            
-                            # Clean up msg_id (sometimes it comes with whitespace/newlines)
-                            raw_msg_id = msg.get("Message-ID", "")
-                            if raw_msg_id:
-                                msg_id = str(raw_msg_id).strip()
-                            else:
-                                msg_id = str(uuid.uuid4())
-                                
-                            existing = Email.query.filter_by(message_id=msg_id).first()
-                            if existing:
-                                print(f"  Email already exists, overriding received_at to surface as recent: {subject}")
-                                existing.received_at = datetime.now()
-                                db.session.commit()
-                                continue
-                                
-                            # Truncate body_text to fit in MySQL TEXT column (approx 65k bytes max)
-                            if len(body_text) > 60000:
-                                body_text = body_text[:60000]
-                            
-                            # Extract actual date from email header to preserve correct order
-                            import email.utils
-                            date_header = msg.get("Date")
-                            email_date = datetime.now()
-                            if date_header:
+                    parsed = date_parser.parse(str(dt_val))
+                    if is_end and parsed.hour == 0 and parsed.minute == 0 and parsed.second == 0:
+                        parsed = parsed.replace(hour=23, minute=59, second=59)
+                    return parsed.strftime("%Y-%m-%dT%H:%M:%SZ")
+                except Exception:
+                    return str(dt_val)
+
+            date_filters = []
+            if start_date:
+                fmt_start = format_graph_datetime(start_date)
+                date_filters.append(f"receivedDateTime ge {fmt_start}")
+            if end_date:
+                fmt_end = format_graph_datetime(end_date, is_end=True)
+                date_filters.append(f"receivedDateTime le {fmt_end}")
+                
+            filter_param = f"$filter={' and '.join(date_filters)}&" if date_filters else ""
+                
+            if is_delegated:
+                endpoint = f"https://graph.microsoft.com/v1.0/me/messages?{filter_param}$top=50&$orderby=receivedDateTime desc"
+            else:
+                endpoint = f"https://graph.microsoft.com/v1.0/users/{target_account}/messages?{filter_param}$top=50&$orderby=receivedDateTime desc"
+            
+            total_processed = 0
+            page_count = 0
+            max_pages = 10  # Process up to 500 emails per sync
+            
+            while endpoint and page_count < max_pages:
+                page_count += 1
+                response = requests.get(endpoint, headers=headers)
+                if not response.ok:
+                    print(f"Failed to fetch emails for {target_account}: {response.status_code} - {response.text}")
+                    break
+                    
+                data = response.json()
+                messages = data.get('value', [])
+                
+                if not messages:
+                    break
+                    
+                print(f"Found {len(messages)} emails for {target_account} (Page {page_count}). Processing...")
+                
+                for msg in messages:
+                    try:
+                        subject = msg.get("subject", "")
+                        sender = msg.get("from", {}).get("emailAddress", {}).get("address", "")
+                        body_text = msg.get("body", {}).get("content", "")
+                        msg_id = msg.get("id")
+                        conversation_id = msg.get("conversationId")
+                        msg_is_read = bool(msg.get("isRead", False))
+                        
+                        existing = Email.query.filter_by(message_id=msg_id).first()
+                        if existing:
+                            changed = False
+                            # Backfill thread_id if it was not previously recorded
+                            if not existing.thread_id and conversation_id:
+                                existing.thread_id = conversation_id
+                                changed = True
+                            if existing.is_read != msg_is_read:
+                                existing.is_read = msg_is_read
+                                changed = True
+                            if changed:
                                 try:
-                                    email_date = email.utils.parsedate_to_datetime(date_header).replace(tzinfo=None)
+                                    db.session.commit()
+                                except Exception:
+                                    db.session.rollback()
+                                    
+                            # If previously interrupted during processing, re-trigger classification
+                            if existing.processed_status in ('PROCESSING', 'FAILED') and llm_client:
+                                class_exists = Classification.query.filter_by(email_id=existing.id).first()
+                                if not class_exists:
+                                    print(f"  Email exists with incomplete classification, re-queueing: {subject}")
+                                    thread = threading.Thread(
+                                        target=process_classification_background,
+                                        args=(app, existing.id, target_account)
+                                    )
+                                    thread.start()
+                            continue
+                            
+                        print(f"Processing email: {subject}")
+                        
+                        # Truncate body_text to fit in MySQL TEXT column (approx 65k bytes max)
+                        if len(body_text) > 60000:
+                            body_text = body_text[:60000]
+                        
+                        # Fetch the latest message timestamp (checks receivedDateTime and sentDateTime)
+                        dates = []
+                        for d_field in ["receivedDateTime", "sentDateTime"]:
+                            if msg.get(d_field):
+                                try:
+                                    dates.append(date_parser.parse(msg[d_field]).replace(tzinfo=None))
                                 except Exception:
                                     pass
-                            
-                            new_email = Email(
-                                id=str(uuid.uuid4()),
-                                message_id=msg_id,
-                                sender_email=sender,
-                                recipient_email=EMAIL_ACCOUNT,
-                                subject=subject,
-                                body_text=body_text,
-                                received_at=email_date,
-                                processed_status='PROCESSING'
-                            )
-                            db.session.add(new_email)
-                            try:
-                                db.session.commit()
-                            except Exception as e:
-                                db.session.rollback()
-                                print(f"  Skipping (duplicate or DB error on insert): {e}")
-                                continue
-                                
-                            # Process LLM classification synchronously
-                            classify_email_sync(new_email)
-                            db.session.commit()
-                except Exception as inner_e:
-                    print(f"Error processing email ID {e_id}: {inner_e}")
-                    db.session.rollback()
+                        email_date = max(dates) if dates else datetime.now()
                         
-            mail.close()
-            mail.logout()
-            print(f"Successfully processed {len(email_ids)} emails.")
+                        new_email = Email(
+                            id=str(uuid.uuid4()),
+                            message_id=msg_id,
+                            thread_id=conversation_id,
+                            sender_email=sender,
+                            recipient_email=target_account,
+                            subject=subject,
+                            body_text=body_text,
+                            received_at=email_date,
+                            processed_status='PROCESSING',
+                            is_read=msg_is_read
+                        )
+                        db.session.add(new_email)
+                        try:
+                            db.session.commit()
+                        except Exception as e:
+                            db.session.rollback()
+                            print(f"  Skipping (duplicate or DB error on insert): {e}")
+                            continue
+                        
+                        # Process LLM classification asynchronously
+                        thread = threading.Thread(
+                            target=process_classification_background,
+                            args=(app, new_email.id, target_account)
+                        )
+                        thread.start()
+                        
+                        total_processed += 1
+                        
+                    except Exception as inner_e:
+                        print(f"Error processing email ID {msg.get('id')}: {inner_e}")
+                        db.session.rollback()
+                        
+                endpoint = data.get('@odata.nextLink')
+                        
+            print(f"Successfully processed {total_processed} emails for {target_account}.")
         except Exception as e:
-            print(f"Failed to fetch emails: {e}")
+            print(f"Failed to fetch emails for {target_account}: {e}")
 
 if __name__ == '__main__':
-    if not EMAIL_ACCOUNT or not PASSWORD:
-        print("Please set EMAIL_ACCOUNT and EMAIL_PASSWORD in environment.")
+    target = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_EMAIL_ACCOUNT
+    if not target:
+        print("Usage: python ingestion.py <user_email_address>")
     else:
-        fetch_emails()
+        fetch_emails(user_email=target)

@@ -1,0 +1,13 @@
+venv/
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.db-journal
+.git/
+.gitignore
+.env
+.env.*
+.DS_Store

@@ -16,6 +16,7 @@ class Email(db.Model):
     received_at = db.Column(db.DateTime, nullable=False)
     ingested_at = db.Column(db.DateTime, default=datetime.utcnow)
     processed_status = db.Column(db.Enum('PENDING', 'PROCESSING', 'COMPLETED', 'FAILED'), default='PENDING')
+    is_read = db.Column(db.Boolean, default=False, nullable=False)
 
 class Attachment(db.Model):
     __tablename__ = 'attachments'

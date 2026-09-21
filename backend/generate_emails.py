@@ -1,17 +1,20 @@
-import smtplib
-from email.mime.text import MIMEText
-from email.mime.multipart import MIMEMultipart
 import time
 import os
+import requests
 from dotenv import load_dotenv
 
 # Load credentials
 load_dotenv(os.path.join(os.path.dirname(os.path.dirname(__file__)), '.env'))
 email_acc = os.getenv('EMAIL_ACCOUNT')
-email_pass = os.getenv('EMAIL_PASSWORD')
 
-if not email_acc or not email_pass:
-    print("Could not load email credentials from .env")
+if not email_acc:
+    print("Could not load EMAIL_ACCOUNT from .env")
+    exit(1)
+
+try:
+    from graph_auth import get_graph_token
+except ImportError:
+    print("Could not import graph_auth. Ensure it is in the same directory.")
     exit(1)
 
 emails_to_send = [
@@ -50,23 +53,38 @@ emails_to_send = [
 
 print(f"Sending 20 emails to {email_acc}...")
 try:
-    server = smtplib.SMTP('smtp.gmail.com', 587)
-    server.starttls()
-    server.login(email_acc, email_pass)
+    token = get_graph_token()
+    headers = {
+        'Authorization': f'Bearer {token}',
+        'Content-Type': 'application/json'
+    }
     
     for idx, email_data in enumerate(emails_to_send, 1):
-        msg = MIMEMultipart()
-        msg['From'] = email_acc
-        msg['To'] = email_acc
-        msg['Subject'] = f"[{email_data['category']}] {email_data['subject']}"
+        subject = f"[{email_data['category']}] {email_data['subject']}"
+        body = email_data['body']
         
-        msg.attach(MIMEText(email_data['body'], 'plain'))
+        message_payload = {
+            "message": {
+                "subject": subject,
+                "body": {
+                    "contentType": "Text",
+                    "content": body
+                },
+                "toRecipients": [{"emailAddress": {"address": email_acc}}]
+            },
+            "saveToSentItems": "true"
+        }
         
-        server.send_message(msg)
-        print(f"Sent {idx}/20: {msg['Subject']}")
+        endpoint = f"https://graph.microsoft.com/v1.0/users/{email_acc}/sendMail"
+        response = requests.post(endpoint, headers=headers, json=message_payload)
+        
+        if response.ok:
+            print(f"Sent {idx}/20: {subject}")
+        else:
+            print(f"Failed {idx}/20: {response.status_code} - {response.text}")
+            
         time.sleep(1) # Add a small delay to avoid rate limits
         
-    server.quit()
     print("All emails sent successfully!")
 except Exception as e:
     print(f"Error sending emails: {e}")

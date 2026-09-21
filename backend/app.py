@@ -18,11 +18,15 @@ scheduler = APScheduler()
 def scheduled_email_fetch():
     # Import inside to prevent circular imports
     from ingestion import fetch_emails
-    print("\n[Scheduler] Triggering background email ingestion...")
-    try:
-        fetch_emails()
-    except Exception as e:
-        print(f"[Scheduler] Error running fetch_emails: {e}")
+    default_email = os.getenv('EMAIL_ACCOUNT')
+    if default_email:
+        print(f"\n[Scheduler] Triggering background email ingestion for {default_email}...")
+        try:
+            fetch_emails(user_email=default_email)
+        except Exception as e:
+            print(f"[Scheduler] Error running fetch_emails: {e}")
+    else:
+        print("\n[Scheduler] Background loop idle (dynamic multi-user mode: email sync is triggered per authenticated user session).")
 
 def create_app():
     app = Flask(__name__)
@@ -33,11 +37,21 @@ def create_app():
     
     # Initialize extensions
     db.init_app(app)
+    with app.app_context():
+        try:
+            db.create_all()
+        except Exception as e:
+            print(f"[Database] Notice creating tables: {e}")
+            
     Migrate(app, db)
     CORS(app, supports_credentials=True)
     
     # Initialize and start the scheduler if not already running
-    if not scheduler.running and os.environ.get('WERKZEUG_RUN_MAIN') == 'true':
+    should_run_scheduler = (
+        os.environ.get('WERKZEUG_RUN_MAIN') == 'true' or 
+        (not app.debug and os.environ.get('RUN_SCHEDULER', 'true').lower() == 'true')
+    )
+    if not scheduler.running and should_run_scheduler:
         scheduler.init_app(app)
         
         enable_loop = os.environ.get('ENABLE_LOOP', 'yes').lower() == 'yes'
@@ -52,13 +66,7 @@ def create_app():
                 seconds=poll_interval
             )
         else:
-            print("Loop is disabled. Running email fetch ONCE immediately.")
-            scheduler.add_job(
-                id='fetch_emails_job_once',
-                func=scheduled_email_fetch,
-                trigger='date', # Runs once at the current time
-                run_date=datetime.now()
-            )
+            print("[Scheduler] Polling loop is disabled. Email ingestion is triggered on-demand per user session.")
             
         scheduler.start()
     
@@ -73,4 +81,7 @@ def create_app():
 
 if __name__ == '__main__':
     app = create_app()
-    app.run(debug=True, port=5000)
+    host = os.environ.get('FLASK_HOST', '0.0.0.0')
+    port = int(os.environ.get('FLASK_PORT', 5000))
+    app.run(debug=True, host=host, port=port)
+
