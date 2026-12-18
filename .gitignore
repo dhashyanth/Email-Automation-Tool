@@ -2,6 +2,10 @@
 .env
 .env.*
 
+# Local-only scripts with credentials
+djangoLLM_client.py
+connect.py
+
 # Python
 backend/venv/
 backend/__pycache__/
